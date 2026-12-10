@@ -6,7 +6,7 @@ y sin red**. Cada documento produce un `.md` con sus imágenes exportadas como P
 externos enlazados por ruta relativa.
 
 **Flujo:** `podman build` (una vez) → `./descargar-modelos.sh` (una vez, con red)
-→ `./convertir.sh <archivo|directorio>` (cada uso, contenedor efímero con
+→ `./convertir.sh <archivo|directorio>...` (cada uso, contenedor efímero con
 `--network none`).
 
 ## Requisitos del host
@@ -39,6 +39,8 @@ ya están, no descarga nada.
 ```bash
 ./convertir.sh informe.pdf                       # un archivo
 ./convertir.sh ~/Documentos/contratos/            # un directorio, recursivo
+./convertir.sh ~/Descargas/INFORMES\ MEDICIONES/*  # comodín: varios archivos/carpetas
+./convertir.sh a.pdf b.docx ~/otra/carpeta/       # varias entradas sueltas
 ./convertir.sh escaneo.pdf --ocr                  # PDF escaneado (sin capa de texto)
 ./convertir.sh escaneo.pdf --ocr --forzar-ocr-pagina   # capa de texto basura
 ./convertir.sh memoria.docx --docx-via-pdf        # .docx con maquetación compleja
@@ -56,7 +58,17 @@ salida/
         └── image_000000_<hash>.png
 ```
 
-Al procesar un directorio se replica su estructura. Al final se imprime un
+Al procesar un directorio se replica su estructura.
+
+**Varias entradas (comodín).** Con más de una ruta, cada entrada se convierte
+relativa a su carpeta padre: un archivo va a `salida/<nombre>/` y una
+subcarpeta a `salida/<subcarpeta>/...`. Los archivos que no son `.pdf`/`.docx`
+(típicos al usar `*`: `.xlsx`, `.txt`...) se ignoran y se avisan, en lugar de
+abortar; si ninguna entrada contiene documentos, el código es `2`. Cada carpeta
+padre distinta se monta por separado en solo lectura (nunca un ancestro común
+como `$HOME`). Si un nombre empieza por `-`, pon `--` antes de las rutas. Si el
+comodín no coincide con nada, bash lo deja literal y el script avisa de que la
+ruta no existe. Al final se imprime un
 resumen (total, convertidos, omitidos, fallidos con su motivo, páginas y tiempo).
 
 **Códigos de salida:** `0` sin fallos · `1` falló al menos un documento ·

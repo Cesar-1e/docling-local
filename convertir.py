@@ -104,8 +104,9 @@ def parsear_argumentos(argv: list[str] | None = None) -> argparse.Namespace:
         prog="convertir.py",
         description="Convierte .pdf/.docx a Markdown con Docling, sin red.",
     )
-    p.add_argument("entrada", nargs="?", default="/entrada",
-                   help="archivo .pdf/.docx o directorio (recursivo). Por defecto /entrada")
+    p.add_argument("entrada", nargs="*", default=["/entrada"],
+                   help="uno o varios archivos .pdf/.docx o directorios (recursivo). "
+                        "Por defecto /entrada")
     p.add_argument("--salida", default="/salida", help="directorio de salida (por defecto /salida)")
     p.add_argument("--ocr", action="store_true",
                    help="activa OCR con Tesseract (spa+eng) para PDF escaneados")
@@ -150,6 +151,18 @@ def es_candidato(ruta: Path) -> bool:
     return ruta.suffix.lower() in EXTENSIONES
 
 
+def recorrer(directorio: Path) -> list[Documento]:
+    """Documentos de un directorio (recursivo), relativos a él, en orden."""
+    docs: list[Documento] = []
+    for dirpath, dirnames, filenames in os.walk(directorio, followlinks=False):
+        dirnames.sort()
+        for nombre in sorted(filenames):
+            ruta = Path(dirpath) / nombre
+            if es_candidato(ruta) and ruta.is_file():
+                docs.append(Documento(ruta, ruta.relative_to(directorio)))
+    return docs
+
+
 def descubrir(entrada: Path) -> tuple[Path, list[Documento]]:
     """Devuelve (raíz, documentos ordenados)."""
     if not entrada.exists():
@@ -161,16 +174,41 @@ def descubrir(entrada: Path) -> tuple[Path, list[Documento]]:
     if not entrada.is_dir():
         raise ErrorUso(f"{entrada} no es un archivo ni un directorio")
 
-    docs: list[Documento] = []
-    for dirpath, dirnames, filenames in os.walk(entrada, followlinks=False):
-        dirnames.sort()
-        for nombre in sorted(filenames):
-            ruta = Path(dirpath) / nombre
-            if es_candidato(ruta) and ruta.is_file():
-                docs.append(Documento(ruta, ruta.relative_to(entrada)))
+    docs = recorrer(entrada)
     if not docs:
         raise ErrorUso(f"no se encontraron archivos .pdf ni .docx en {entrada}")
     return entrada, docs
+
+
+def descubrir_varias(entradas: list[Path]) -> tuple[list[Documento], list[Path]]:
+    """Varias entradas (p. ej. un comodín expandido por la shell).
+
+    Cada entrada se toma relativa a su carpeta padre: un archivo va a
+    <nombre>/ y un directorio a <directorio>/<ruta relativa>/. Los archivos que
+    no son .pdf/.docx se ignoran (habitual con '*') en lugar de abortar.
+    Devuelve (documentos, ignorados).
+    """
+    docs: list[Documento] = []
+    ignorados: list[Path] = []
+    vistos: set[Path] = set()
+    for entrada in entradas:
+        if not entrada.exists():
+            raise ErrorUso(f"no existe la ruta de entrada: {entrada}")
+        if entrada.is_dir():
+            nuevos = [Documento(d.ruta, entrada.name / d.relativa) for d in recorrer(entrada)]
+        elif entrada.is_file() and es_candidato(entrada):
+            nuevos = [Documento(entrada, Path(entrada.name))]
+        else:
+            ignorados.append(entrada)
+            continue
+        for d in nuevos:
+            if d.ruta not in vistos:
+                vistos.add(d.ruta)
+                docs.append(d)
+    if not docs:
+        raise ErrorUso("ninguna de las entradas contiene archivos .pdf ni .docx")
+    docs.sort(key=lambda d: str(d.relativa))
+    return docs, ignorados
 
 
 # --------------------------------------------------------------------------
@@ -435,7 +473,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = Config.desde_entorno()
-        raiz, docs = descubrir(Path(args.entrada))
+        ignorados: list[Path] = []
+        if len(args.entrada) == 1:
+            raiz, docs = descubrir(Path(args.entrada[0]))
+        else:
+            docs, ignorados = descubrir_varias([Path(e) for e in args.entrada])
+            raiz = f"{len(args.entrada)} entradas"
         salida = Path(args.salida)
         if not salida.is_dir():
             raise ErrorUso(f"el directorio de salida no existe: {salida}")
@@ -467,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
 
     log.info("docling-local: %d documento(s) en %s -> %s (OCR: %s, backend PDF: %s, hilos: %d)",
              len(docs), raiz, salida, "sí" if args.ocr else "no", args.backend_pdf, cfg.hilos)
+    for ig in ignorados:
+        log.info("ignorado (no es .pdf/.docx): %s", ig.name)
 
     conversor = None
     try:

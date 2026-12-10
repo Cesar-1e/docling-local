@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Convierte un .pdf/.docx (o todos los de un directorio) a Markdown con Docling,
-# en un contenedor efímero SIN RED.
+# Convierte .pdf/.docx (archivos sueltos, directorios o un comodín) a Markdown
+# con Docling, en un contenedor efímero SIN RED.
 #
-# Uso: ./convertir.sh <archivo|directorio> [--salida DIR] [opciones de convertir.py]
+# Uso: ./convertir.sh <archivo|directorio>... [--salida DIR] [opciones de convertir.py]
 #   Opciones: --ocr  --forzar-ocr-pagina  --docx-via-pdf
 #             --backend-pdf {docling-parse,pypdfium2}  --sobrescribir
 set -euo pipefail
@@ -13,9 +13,12 @@ VOLUMEN_MODELOS="docling-modelos"
 
 uso() {
     cat >&2 <<'EOF'
-Uso: ./convertir.sh <archivo|directorio> [--salida DIR] [opciones]
+Uso: ./convertir.sh <archivo|directorio>... [--salida DIR] [opciones]
 
-  <archivo|directorio>   .pdf/.docx, o directorio (recursivo) con ellos.
+  <archivo|directorio>   Uno o varios .pdf/.docx o directorios (recursivo).
+                         Admite comodines: ./convertir.sh ~/Descargas/informes/*
+                         Con varias entradas se ignoran los archivos que no son
+                         .pdf/.docx. Usa -- antes de rutas que empiecen por '-'.
   --salida DIR           Carpeta de salida en el host (por defecto ./salida).
   --ocr                  OCR con Tesseract (spa+eng) para PDF escaneados.
   --forzar-ocr-pagina    OCR de la página completa (solo junto con --ocr).
@@ -40,11 +43,12 @@ IMAGEN="${IMAGEN:-$(leer_env IMAGEN docling-local:0.1.0)}"
 DOCLING_CPUS="${DOCLING_CPUS:-$(leer_env DOCLING_CPUS 16)}"
 
 # --- Argumentos -------------------------------------------------------------
-entrada=""
+entradas=()
 salida=""
 pasar=()
 while (($#)); do
     case "$1" in
+        --) shift; entradas+=("$@"); break ;;
         -h|--help) uso; exit 0 ;;
         --salida)
             [[ $# -ge 2 ]] || { echo "ERROR: --salida requiere un directorio" >&2; exit 2; }
@@ -54,32 +58,55 @@ while (($#)); do
             [[ $# -ge 2 ]] || { echo "ERROR: --backend-pdf requiere un valor" >&2; exit 2; }
             pasar+=("$1" "$2"); shift 2 ;;
         -*) pasar+=("$1"); shift ;;
-        *)
-            if [[ -z "$entrada" ]]; then entrada="$1"
-            else echo "ERROR: argumento inesperado: $1" >&2; uso; exit 2
-            fi
-            shift ;;
+        *) entradas+=("$1"); shift ;;
     esac
 done
 
-if [[ -z "$entrada" ]]; then
+if ((${#entradas[@]} == 0)); then
     uso; exit 2
 fi
 
-if ! entrada_abs="$(realpath -e -- "$entrada" 2>/dev/null)"; then
-    echo "ERROR: no existe la ruta de entrada: $entrada" >&2
-    exit 2
-fi
+# Montajes de entrada (todos en solo lectura) y rutas que ve el contenedor.
+montajes=()      # carpetas del host a montar
+rutas_contenedor=()
 
-if [[ -f "$entrada_abs" ]]; then
-    montaje_entrada="$(dirname -- "$entrada_abs")"
-    ruta_contenedor="/entrada/$(basename -- "$entrada_abs")"
-elif [[ -d "$entrada_abs" ]]; then
-    montaje_entrada="$entrada_abs"
-    ruta_contenedor="/entrada"
+if ((${#entradas[@]} == 1)); then
+    # Una sola entrada: comportamiento original.
+    if ! entrada_abs="$(realpath -e -- "${entradas[0]}" 2>/dev/null)"; then
+        echo "ERROR: no existe la ruta de entrada: ${entradas[0]}" >&2
+        exit 2
+    fi
+    if [[ -f "$entrada_abs" ]]; then
+        montajes=("$(dirname -- "$entrada_abs")")
+        rutas_contenedor=("/entrada/$(basename -- "$entrada_abs")")
+    elif [[ -d "$entrada_abs" ]]; then
+        montajes=("$entrada_abs")
+        rutas_contenedor=("/entrada")
+    else
+        echo "ERROR: la entrada no es un archivo ni un directorio: $entrada_abs" >&2
+        exit 2
+    fi
 else
-    echo "ERROR: la entrada no es un archivo ni un directorio: $entrada_abs" >&2
-    exit 2
+    # Varias entradas (p. ej. un comodín): se monta cada carpeta padre distinta
+    # una sola vez en /entrada/<n>, sin subir a un ancestro común (que podría
+    # ser $HOME o /). Cada entrada se convierte relativa a su carpeta padre.
+    declare -A indice_montaje=()
+    for e in "${entradas[@]}"; do
+        if ! abs="$(realpath -e -- "$e" 2>/dev/null)"; then
+            echo "ERROR: no existe la ruta de entrada: $e" >&2
+            exit 2
+        fi
+        if [[ "$abs" == / ]]; then
+            echo "ERROR: no se puede convertir la raíz del sistema (/)" >&2
+            exit 2
+        fi
+        padre="$(dirname -- "$abs")"
+        if [[ -z "${indice_montaje[$padre]+x}" ]]; then
+            indice_montaje[$padre]=${#montajes[@]}
+            montajes+=("$padre")
+        fi
+        rutas_contenedor+=("/entrada/${indice_montaje[$padre]}/$(basename -- "$abs")")
+    done
 fi
 
 salida="${salida:-$PWD/salida}"
@@ -87,7 +114,7 @@ mkdir -p -- "$salida"
 salida_abs="$(realpath -e -- "$salida")"
 
 # Los dos puntos rompen la sintaxis de -v origen:destino:opciones.
-for ruta in "$montaje_entrada" "$salida_abs"; do
+for ruta in "${montajes[@]}" "$salida_abs"; do
     if [[ "$ruta" == *:* ]]; then
         echo "ERROR: la ruta contiene ':' y no se puede montar: $ruta" >&2
         exit 2
@@ -113,6 +140,15 @@ if ! podman volume exists "$VOLUMEN_MODELOS" \
     exit 2
 fi
 
+montaje_args=()
+if ((${#entradas[@]} == 1)); then
+    montaje_args=(-v "${montajes[0]}:/entrada:ro")
+else
+    for i in "${!montajes[@]}"; do
+        montaje_args+=(-v "${montajes[$i]}:/entrada/$i:ro")
+    done
+fi
+
 env_args=()
 if [[ -f "$ENV_FILE" ]]; then
     env_args=(--env-file "$ENV_FILE")
@@ -133,9 +169,9 @@ exec podman run --rm \
     --cpus "$DOCLING_CPUS" \
     --cap-drop=ALL \
     --security-opt no-new-privileges \
-    -v "${montaje_entrada}:/entrada:ro" \
+    "${montaje_args[@]}" \
     -v "${salida_abs}:/salida:rw" \
     -v "${VOLUMEN_MODELOS}:/modelos:ro" \
     "${env_args[@]}" \
     "$IMAGEN" \
-    "$ruta_contenedor" --salida /salida "${pasar[@]}"
+    --salida /salida "${pasar[@]}" -- "${rutas_contenedor[@]}"
